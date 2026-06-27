@@ -1,0 +1,9 @@
+.env
+technitium-certs/
+*.key
+*.pfx
+*.crt
+*.token
+.technitium-token
+logs/
+dns_audits/

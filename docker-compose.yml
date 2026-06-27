@@ -1,0 +1,195 @@
+# ==============================================================================
+# OSINT Fortress DNS Stack
+#
+# Layer 1 — Technitium DNS  :53   — query analytics, REST API, OSINT intelligence
+# Layer 2 — Unbound         :5335 — true root recursion, RFC 8806 local root zone
+# Layer 3 — DNSCrypt-proxy  :5300 — anonymized 2-hop relay chain, ODoH
+# Layer 4 — Tor SOCKS       :9050 — nuclear option: DNS-over-Tor
+#
+# Web UIs (LAN only — no auth proxy needed):
+#   Technitium  → http://${LAN_IP}:5380
+#   Tor status  → http://${LAN_IP}:9080 (privoxy)
+# ==============================================================================
+
+networks:
+  dns-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+
+volumes:
+  technitium-config:
+
+services:
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # LAYER 1: Technitium DNS Server
+  # All-in-one DNS with exceptional OSINT query analytics, REST API,
+  # per-client profiles, split-horizon zones, TOTP 2FA, clustering with Pi5
+  # ─────────────────────────────────────────────────────────────────────────────
+  technitium:
+    image: technitium/dns-server:latest
+    container_name: dns-technitium
+    hostname: osint-dns
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    networks:
+      dns-net:
+        ipv4_address: 172.31.0.2
+    ports:
+      # DNS — LAN, loopback, and Tailscale mesh (not 0.0.0.0 — no internet exposure)
+      - "${LAN_IP}:53:53/udp"
+      - "${LAN_IP}:53:53/tcp"
+      - "127.0.0.1:53:53/udp"
+      - "127.0.0.1:53:53/tcp"
+      - "${TAILSCALE_IP}:53:53/udp"
+      - "${TAILSCALE_IP}:53:53/tcp"
+      # Tailscale mesh DNS — all Tailscale peers can use this fortress
+      # DNS-over-TLS — for Kasm workspaces + mobile clients
+      - "${LAN_IP}:853:853/tcp"
+      - "${TAILSCALE_IP}:853:853/tcp"
+      # DNS-over-HTTPS — for browsers + Kasm
+      - "${LAN_IP}:8053:8053/tcp"
+      - "${TAILSCALE_IP}:8053:8053/tcp"
+      # Web UI — LAN + Tailscale
+      - "${LAN_IP}:5380:5380/tcp"
+      - "127.0.0.1:5380:5380/tcp"
+      - "${TAILSCALE_IP}:5380:5380/tcp"
+    environment:
+      - DNS_SERVER_DOMAIN=osint-dns.local
+      - DNS_SERVER_ADMIN_PASSWORD=${DNS_ADMIN_PASSWORD:-OsintFortress2025!}
+      # Forward to Unbound (recursive root resolver)
+      - DNS_SERVER_FORWARDERS=172.31.0.3:5335
+      - DNS_SERVER_FORWARDER_PROTOCOL=Udp
+      # Only recurse for private networks — don't be an open resolver
+      - DNS_SERVER_RECURSION=AllowOnlyForPrivateNetworks
+      - DNS_SERVER_RECURSION_DENIED_FOR_LOCALHOST=false
+      - DNS_SERVER_LOG_USING_LOCAL_TIME=true
+      - TZ=${TZ:-America/New_York}
+    volumes:
+      - technitium-config:/etc/dns
+      # Persist TLS cert — bind-mounts the .pfx into the named volume so recreation doesn't lose DoT/DoH
+      - ./technitium-certs/dns.pfx:/etc/dns/dns.pfx:ro
+    sysctls:
+      - net.ipv4.ip_local_port_range=1024 65535
+    depends_on:
+      unbound:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "nslookup", "cloudflare.com", "127.0.0.1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # LAYER 2: Unbound — True Recursive Root Resolver
+  # Queries root servers directly. No upstream DNS provider ever sees your queries.
+  # RFC 8806: downloads and serves a LOCAL COPY of the root zone —
+  #           after initial sync, never needs to contact root servers again.
+  # QNAME minimization: each server only gets the minimum labels it needs.
+  # ─────────────────────────────────────────────────────────────────────────────
+  unbound:
+    image: mvance/unbound:latest
+    container_name: dns-unbound
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    networks:
+      dns-net:
+        ipv4_address: 172.31.0.3
+    ports:
+      - "127.0.0.1:5335:5335/udp"
+      - "127.0.0.1:5335:5335/tcp"
+    volumes:
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+      - ./unbound/conf.d:/opt/unbound/etc/unbound/conf.d:ro
+      - ./unbound/zones.d:/opt/unbound/etc/unbound/zones.d:ro
+      - ./unbound/root-zone:/opt/unbound/etc/unbound/root-zone  # bind mount so root.hints is visible
+    healthcheck:
+      test: ["CMD", "drill", "@127.0.0.1", "-p", "5335", "cloudflare.com"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # LAYER 3: DNSCrypt-proxy — Anonymized 2-hop Relay
+  # Used as an OPTIONAL forward zone in Technitium for sensitive OSINT queries.
+  # Your machine's IP never reaches the DNS resolver — only the relay's IP does.
+  # Relay knows your IP but NOT what you're querying.
+  # Resolver knows the query but only sees the relay's IP.
+  # Neither can fully de-anonymize you alone.
+  # Also exposed on host port 5300 for direct use (e.g. dig @127.0.0.1 -p 5300)
+  # ─────────────────────────────────────────────────────────────────────────────
+  dnscrypt:
+    image: klutchell/dnscrypt-proxy:latest
+    container_name: dns-dnscrypt
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    networks:
+      dns-net:
+        ipv4_address: 172.31.0.4
+    ports:
+      # Also expose on localhost for manual OSINT queries
+      - "127.0.0.1:5300:5300/udp"
+      - "127.0.0.1:5300:5300/tcp"
+    volumes:
+      - ./dnscrypt/dnscrypt-proxy.toml:/config/dnscrypt-proxy.toml:ro
+      - ./dnscrypt/blocklist.txt:/config/blocklist.txt:ro
+    depends_on:
+      - tor
+    healthcheck:
+      test: ["CMD", "dnscrypt-proxy", "-resolve", "cloudflare.com", "-config", "/config/dnscrypt-proxy.toml"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # LAYER 4: Tor — Nuclear Option
+  # DNSCrypt-proxy can route through Tor SOCKS5 proxy.
+  # When enabled: DNS query → DNSCrypt → Tor circuit → Resolver
+  # Even the relay can't see your real IP.
+  # Also usable directly: dig @127.0.0.1 -p 5301 (when Tor mode is toggled on)
+  # Privoxy web UI at :9080 for proxy status
+  # ─────────────────────────────────────────────────────────────────────────────
+  tor:
+    image: dperson/torproxy:latest
+    container_name: dns-tor
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    networks:
+      dns-net:
+        ipv4_address: 172.31.0.5
+    ports:
+      # SOCKS5 — usable by other containers and local apps
+      - "127.0.0.1:9050:9050/tcp"
+      # Privoxy HTTP proxy (shows Tor status / circuit info)
+      - "${LAN_IP}:9080:8118/tcp"
+    environment:
+      - TOR_MaxCircuitDirtiness=600
+      - TOR_NewCircuitPeriod=300
+    healthcheck:
+      # Check SOCKS5 port — more reliable than Privoxy which hits MaxClients under load
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9050"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Auto-restart any dns-fortress container whose REAL healthcheck fails
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: dns-autoheal
+    restart: unless-stopped
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=30
+      - AUTOHEAL_START_PERIOD=60
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

@@ -1,0 +1,120 @@
+# DNSCrypt-proxy — Anonymized DNS Layer
+# Listens on :5300 inside the container (mapped to 127.0.0.1:5300 on host)
+# For sensitive OSINT queries where your machine's IP must never touch a resolver.
+#
+# How Anonymized DNS works:
+#   Your machine → [encrypted query for Resolver R, wrapped for Relay X]
+#                          Relay X  ← knows your IP, CANNOT read the query
+#                               ↓
+#                          Resolver R  ← knows the query, only sees Relay X IP
+#   Neither party alone can link your IP to your query.
+#
+# For the nuclear option (route through Tor instead), change:
+#   proxy = "socks5://172.31.0.5:9050"
+
+listen_addresses = ['0.0.0.0:5300']
+max_clients = 250
+
+# ── Server requirements — CRITICAL for OSINT ────────────────────────────────
+require_dnssec   = true    # Only use DNSSEC-validating resolvers
+require_nolog    = true    # Only use resolvers that claim no query logging
+require_nofilter = true    # Don't use resolvers that filter (we filter via Technitium)
+
+ipv4_servers = true
+ipv6_servers = false
+
+# NextDNS excluded — we don't want to connect to their infrastructure
+disabled_server_names = ['nextdns', 'nextdns-doh', 'nextdns-ipv6']
+
+dnscrypt_servers = true    # Strongest — encrypted + authenticated
+doh_servers      = true    # DNS-over-HTTPS (widely supported)
+odoh_servers     = true    # Oblivious DoH — two-party DoH, strongest DoH variant
+
+# Bootstrap resolvers — ONLY used to fetch the resolver list on startup.
+# These are NOT used for DNS queries.
+bootstrap_resolvers = ['9.9.9.11:53', '149.112.112.11:53']
+ignore_system_dns = true
+
+# ── Optional: Route through Tor (Nuclear Option) ─────────────────────────────
+# Uncomment to route ALL dnscrypt queries through Tor.
+# When active: your IP → Tor circuit → Relay → Resolver
+# Even the anonymized relay chain can't see your real IP.
+# WARNING: Adds significant latency. Use only when needed.
+# proxy = "socks5://172.31.0.5:9050"
+
+timeout    = 5000
+keepalive  = 30
+
+# ── Caching ───────────────────────────────────────────────────────────────────
+cache           = true
+cache_size      = 4096
+cache_min_ttl   = 300
+cache_max_ttl   = 86400
+cache_neg_min_ttl = 60
+cache_neg_max_ttl = 600
+
+# ── Logging — disabled for OSINT privacy ─────────────────────────────────────
+[query_log]
+  file = ''
+
+[nx_log]
+  file = ''
+
+# ── Blocked names (backup layer, Technitium is primary) ──────────────────────
+[blocked_names]
+  blocked_names_file = '/config/blocklist.txt'
+
+# ── Resolver + Relay Source Lists ─────────────────────────────────────────────
+[sources]
+  [sources.public-resolvers]
+    urls = [
+      'https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md',
+      'https://download.dnscrypt.info/resolvers-list/v3/public-resolvers.md'
+    ]
+    cache_file = '/config/public-resolvers.md'
+    minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+    refresh_delay = 72
+    prefix = ''
+
+  [sources.relays]
+    urls = [
+      'https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/relays.md',
+      'https://download.dnscrypt.info/resolvers-list/v3/relays.md'
+    ]
+    cache_file = '/config/relays.md'
+    minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+    refresh_delay = 72
+
+  [sources.odoh-servers]
+    urls = ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/odoh-servers.md']
+    cache_file = '/config/odoh-servers.md'
+    minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+    refresh_delay = 72
+
+  [sources.odoh-relays]
+    urls = ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/odoh-relays.md']
+    cache_file = '/config/odoh-relays.md'
+    minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+    refresh_delay = 72
+
+# ── Anonymized DNS Routes ─────────────────────────────────────────────────────
+# RULE: The relay and resolver MUST be operated by DIFFERENT entities on
+#       DIFFERENT networks, ideally in DIFFERENT countries.
+# This prevents a single party from correlating your IP to your query.
+[anonymized_dns]
+  skip_incompatible = true
+
+  routes = [
+    # Quad9 (Switzerland, DNSCrypt) via DE + NL relays — geographically split
+    { server_name='quad9-dnscrypt-ip4-filter-pri', via=['anon-cs-de', 'anon-ams2'] },
+
+    # Quad9 no-filter variant (DNSCrypt) via FR + UK relays
+    { server_name='quad9-dnscrypt-ip4-nofilter-pri', via=['anon-cs-fr', 'anon-dnscrypt.uk-ipv4'] },
+
+    # Wildcard: all other DNSCrypt servers via diverse relays
+    # (DoH servers like mullvad-doh/nextdns are silently excluded — they can't use relays)
+    { server_name='*', via=['anon-cs-de', 'anon-cs-nl', 'anon-ams2', 'anon-scaleway-ams', 'anon-cs-fr'] },
+  ]
+
+  # These servers are used as RELAYS above — don't also use them as resolvers
+  # (that would defeat the separation requirement)
